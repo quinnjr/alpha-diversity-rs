@@ -32,7 +32,7 @@ use std::collections::HashMap;
 use std::error::Error;
 use std::ffi::CStr;
 use std::os::raw::c_char;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Which alpha-diversity index a plugin computes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -127,6 +127,39 @@ pub fn chao1(counts: &[f64]) -> f64 {
 // ---------------------------------------------------------------------------
 // Parameter / table I/O
 // ---------------------------------------------------------------------------
+
+/// Resolve a path referenced *inside* a parameter file against the PluMA
+/// pipeline convention.
+///
+/// PluMA pipelines lay out parameter files at `<prefix>/parameters/<name>.txt`
+/// and treat all paths inside those files as relative to `<prefix>` (this is
+/// what the upstream R plugins do via `paste(prefix(), ...)`). We don't have
+/// access to PluMA's runtime prefix, so we infer it from the parameter
+/// file's grandparent directory. Fallbacks: the parameter file's parent
+/// directory, then the raw value.
+pub fn resolve_input_path(param_file: &Path, value: &str) -> PathBuf {
+    let p = Path::new(value);
+    if p.is_absolute() {
+        return p.to_path_buf();
+    }
+    let param_dir = param_file.parent();
+    let prefix = param_dir.and_then(Path::parent);
+    if let Some(pre) = prefix {
+        let candidate = pre.join(p);
+        if candidate.exists() {
+            return candidate;
+        }
+    }
+    if let Some(pd) = param_dir {
+        let candidate = pd.join(p);
+        if candidate.exists() {
+            return candidate;
+        }
+    }
+    prefix
+        .map(|pre| pre.join(p))
+        .unwrap_or_else(|| p.to_path_buf())
+}
 
 fn read_parameters<P: AsRef<Path>>(path: P) -> Result<HashMap<String, String>, Box<dyn Error>> {
     let text = std::fs::read_to_string(path)?;
@@ -338,16 +371,19 @@ impl AlphaDiversityPlugin {
 
 impl PluMAPlugin for AlphaDiversityPlugin {
     fn input(&mut self, filepath: String) -> Result<(), Box<dyn Error>> {
-        let params = read_parameters(&filepath)?;
-        let otu_path = params
+        let param_file = PathBuf::from(&filepath);
+        let params = read_parameters(&param_file)?;
+        let otu_raw = params
             .get("otufile")
-            .ok_or("parameter file missing 'otufile'")?
-            .clone();
+            .ok_or("parameter file missing 'otufile'")?;
+        let otu_path = resolve_input_path(&param_file, otu_raw);
         let (samples, otus, counts) = read_otu_csv(&otu_path)?;
         self.samples = samples;
         self.otus = otus;
         self.counts = counts;
-        self.mapping_path = params.get("mapping").cloned();
+        self.mapping_path = params
+            .get("mapping")
+            .map(|v| resolve_input_path(&param_file, v).to_string_lossy().into_owned());
         self.group_column = params.get("column").cloned();
         Ok(())
     }
@@ -554,6 +590,46 @@ mod tests {
         let ptr3 = Chao1_plugin_create();
         assert!(!ptr3.is_null());
         Chao1_plugin_destroy(ptr3);
+    }
+
+    #[test]
+    fn resolve_input_path_uses_pluma_prefix_convention() {
+        // <prefix>/parameters/foo.txt with value "CSV/x.csv"
+        //   -> <prefix>/CSV/x.csv
+        let tmp = tempfile::tempdir().unwrap();
+        let prefix = tmp.path();
+        let params_dir = prefix.join("parameters");
+        let csv_dir = prefix.join("CSV");
+        std::fs::create_dir_all(&params_dir).unwrap();
+        std::fs::create_dir_all(&csv_dir).unwrap();
+        let target = csv_dir.join("x.csv");
+        std::fs::write(&target, "OTU\n").unwrap();
+        let param_file = params_dir.join("foo.txt");
+        std::fs::write(&param_file, "otufile CSV/x.csv\n").unwrap();
+
+        let resolved = resolve_input_path(&param_file, "CSV/x.csv");
+        assert_eq!(resolved, target);
+    }
+
+    #[test]
+    fn resolve_input_path_falls_back_to_param_dir() {
+        // If <prefix>/value doesn't exist but <param_dir>/value does, use that.
+        let tmp = tempfile::tempdir().unwrap();
+        let params_dir = tmp.path().join("parameters");
+        std::fs::create_dir_all(&params_dir).unwrap();
+        let target = params_dir.join("x.csv");
+        std::fs::write(&target, "OTU\n").unwrap();
+        let param_file = params_dir.join("foo.txt");
+        std::fs::write(&param_file, "").unwrap();
+
+        let resolved = resolve_input_path(&param_file, "x.csv");
+        assert_eq!(resolved, target);
+    }
+
+    #[test]
+    fn resolve_input_path_preserves_absolute() {
+        let p = resolve_input_path(Path::new("/etc/foo.txt"), "/absolute/path.csv");
+        assert_eq!(p, PathBuf::from("/absolute/path.csv"));
     }
 
     #[test]
